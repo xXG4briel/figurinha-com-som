@@ -3,18 +3,21 @@
 import { ImagePlusIcon, MusicIcon, PauseIcon, PlayIcon, UploadIcon, XIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState, type DragEvent } from "react";
 import { toast } from "sonner";
+import { CaptionBand, CaptionPanel, useCaptionBand } from "@/components/editor/caption-panel";
 import { DonePanel } from "@/components/editor/done-panel";
 import { CropBox } from "@/components/editor/crop-box";
 import { Timeline } from "@/components/editor/timeline";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { MediaError } from "@/lib/errors";
 import { t } from "@/lib/i18n";
-import { DURATION_PRESETS_MS, type DurationPresetMs } from "@/lib/limits";
+import { DURATION_PRESETS_MS, GIF, WHOLE_MAX_SIDE_PX, type DurationPresetMs } from "@/lib/limits";
+import { captionInset, DEFAULT_CAPTION, renderCaption, type Caption } from "@/lib/media/caption";
 import { MediaClient } from "@/lib/media/client";
-import { CENTERED, toNormalized, type CropState } from "@/lib/media/crop";
+import { CENTERED, frameFor, outputSize, type CropState } from "@/lib/media/crop";
 import type { Peaks } from "@/lib/media/peaks";
 import type { ExportJob, ExportResult } from "@/lib/media/protocol";
 import { changeMax, initialSelection, type Selection } from "@/lib/media/trim";
@@ -29,12 +32,18 @@ type Visual = {
   height: number;
   durationMs: number;
   hasAudio: boolean;
+  /** GIF/WebP com mais de um quadro que este navegador consegue ler. */
+  animated: boolean;
 };
 type Sound = { file: File; url: string; durationMs: number };
+/** "sound": figurinha 1:1 com som. "silent": imagem, GIF ou vídeo sem áudio, também inteira. */
+type Mode = "sound" | "silent";
 type Phase =
   | { name: "edit" }
   | { name: "exporting"; progress: number }
   | { name: "done"; result: ExportResult; previewUrl: string | null; stamp: string };
+
+const MODES: Mode[] = ["sound", "silent"];
 
 // Filtro único e fixo: o app identifica cada arquivo pelos bytes e o coloca no lugar certo
 // (imagem/vídeo ou áudio). Trocar o `accept` a cada clique faz seletores de celular
@@ -58,14 +67,24 @@ export function Editor() {
   const [prefs] = useState(loadPrefs);
 
   const [visual, setVisual] = useState<Visual | null>(null);
-  const [sound, setSound] = useState<Sound | null>(null);
+  const [mode, setMode] = useState<Mode>("sound");
+  // O áudio escolhido fica guardado ao passar pela aba "Sem som", mas não é usado nela.
+  const [storedSound, setStoredSound] = useState<Sound | null>(null);
+  const silent = mode === "silent";
+  const sound = silent ? null : storedSound;
   const [loading, setLoading] = useState(false);
   const [peaks, setPeaks] = useState<Peaks | null>(null);
   const [selection, setSelection] = useState<Selection>({ startMs: 0, endMs: 0 });
   const [crop, setCrop] = useState<CropState>(CENTERED);
+  const [caption, setCaption] = useState<Caption>(DEFAULT_CAPTION);
+  const captionBand = useCaptionBand(caption);
   const [mediaDims, setMediaDims] = useState<{ url: string; width: number; height: number } | null>(null);
   const [presetMs, setPresetMs] = useState<DurationPresetMs>(prefs.presetMs);
   const [background, setBackground] = useState<Background>(prefs.background);
+  const [transparent, setTransparent] = useState(true);
+  // Só valem na aba "Sem som".
+  const [wantWhole, setWantWhole] = useState(true);
+  const [wantGif, setWantGif] = useState(false);
   const [phase, setPhase] = useState<Phase>({ name: "edit" });
   const [playheadMs, setPlayheadMs] = useState<number | null>(null);
 
@@ -81,9 +100,9 @@ export function Editor() {
     return () => URL.revokeObjectURL(visual.url);
   }, [visual]);
   useEffect(() => {
-    if (!sound) return;
-    return () => URL.revokeObjectURL(sound.url);
-  }, [sound]);
+    if (!storedSound) return;
+    return () => URL.revokeObjectURL(storedSound.url);
+  }, [storedSound]);
   useEffect(() => {
     if (phase.name !== "done" || !phase.previewUrl) return;
     const url = phase.previewUrl;
@@ -102,15 +121,24 @@ export function Editor() {
   // Dimensões reais exibidas (EXIF/rotação) quando o elemento já carregou.
   const dims = visual && mediaDims?.url === visual.url ? mediaDims : visual;
 
+  const whole = silent && wantWhole;
+  const still = silent && visual?.kind === "image" && !visual.animated;
+  const format = still ? "png" : "mp4";
+  // MP4 não tem transparência.
+  const canBeTransparent = still || (silent && wantGif);
+  const fill = canBeTransparent && transparent ? "transparent" : background;
+  const inset = captionInset(captionBand, caption.position);
+
   // ------------------------------------------------------------ fontes
 
-  const applySources = (nextVisual: Visual | null, nextSound: Sound | null) => {
+  const applySources = (nextVisual: Visual | null, nextSound: Sound | null, nextMode: Mode = mode) => {
     stop();
     const before = timedOf(visual, sound);
-    const after = timedOf(nextVisual, nextSound);
-    if (nextVisual !== visual) setCrop(CENTERED);
+    const after = timedOf(nextVisual, nextMode === "silent" ? null : nextSound);
+    if (nextVisual !== visual || nextMode !== mode) setCrop(CENTERED);
+    setMode(nextMode);
     setVisual(nextVisual);
-    setSound(nextSound);
+    setStoredSound(nextSound);
     if (before?.file !== after?.file) {
       const token = ++waveToken.current;
       setPeaks(null);
@@ -128,16 +156,20 @@ export function Editor() {
     if (!files.length) return;
     setLoading(true);
     let nextVisual = visual;
-    let nextSound = sound;
+    let nextSound = storedSound;
+    let nextMode = mode;
     for (const file of files) {
       try {
         const info = await analysis.probe(file);
         const url = URL.createObjectURL(file);
-        if (info.kind === "audio") nextSound = { file, url, durationMs: info.durationMs };
+        if (info.kind === "audio") {
+          nextSound = { file, url, durationMs: info.durationMs };
+          nextMode = "sound"; // quem escolhe um áudio quer som
+        }
         else if (info.kind === "image")
-          nextVisual = { file, url, kind: "image", mime: info.mime, width: info.width, height: info.height, durationMs: 0, hasAudio: false };
+          nextVisual = { file, url, kind: "image", mime: info.mime, width: info.width, height: info.height, durationMs: 0, hasAudio: false, animated: info.animated };
         else
-          nextVisual = { file, url, kind: "video", mime: file.type, width: info.width, height: info.height, durationMs: info.durationMs, hasAudio: info.hasAudio };
+          nextVisual = { file, url, kind: "video", mime: file.type, width: info.width, height: info.height, durationMs: info.durationMs, hasAudio: info.hasAudio, animated: false };
       } catch (err) {
         // Tipo e tamanho ajudam a diagnosticar o que o celular entregou.
         toast.error(errorMessage(err), {
@@ -145,7 +177,7 @@ export function Editor() {
         });
       }
     }
-    applySources(nextVisual, nextSound);
+    applySources(nextVisual, nextSound, nextMode);
     setLoading(false);
   };
 
@@ -187,7 +219,7 @@ export function Editor() {
       video.currentTime = 0;
       void video.play().catch(() => {});
     } else if (video) {
-      video.muted = false;
+      video.muted = silent;
       video.loop = false;
     }
     media.currentTime = startMs / 1000;
@@ -221,29 +253,48 @@ export function Editor() {
 
   // ------------------------------------------------------------ exportação
 
-  const audioSourceFile = sound?.file ?? (visual?.kind === "video" && visual.hasAudio ? visual.file : null);
-  const canExport = Boolean(timed && selection.endMs > selection.startMs && (visual?.kind === "video" || audioSourceFile));
+  const audioSourceFile = silent ? null : sound?.file ?? (visual?.kind === "video" && visual.hasAudio ? visual.file : null);
+  const canExport =
+    silent && visual?.kind === "image"
+      ? true
+      : Boolean(timed && selection.endMs > selection.startMs && (visual?.kind === "video" || audioSourceFile));
 
-  const runExport = async () => {
-    if (!canExport || !timed) return;
+  const runExport = async (withGif = silent && wantGif) => {
+    if (!canExport) return;
     stop();
+    setPhase({ name: "exporting", progress: 0 });
+    // Desenha de novo: a faixa da prévia pode estar um passo atrás do texto digitado.
+    const band = visual ? await renderCaption(caption) : null;
+    const frame = visual && dims ? frameFor(dims.width, dims.height, crop, captionInset(band, caption.position), whole) : null;
     const job: ExportJob = {
       visual:
-        visual && dims
-          ? { file: visual.file, kind: visual.kind, mime: visual.mime, crop: toNormalized(dims.width, dims.height, crop) }
+        visual && frame
+          ? {
+              file: visual.file,
+              kind: visual.kind,
+              mime: visual.mime,
+              crop: frame.rect,
+            }
           : null,
+      caption: band ? { bitmap: await createImageBitmap(band), position: caption.position } : null,
       audio: audioSourceFile ? { file: audioSourceFile } : null,
       startMs: selection.startMs,
       endMs: selection.endMs,
       videoFollowsTrim: !sound,
-      background,
-      wantVideo: visual !== null,
+      size: frame ? outputSize(frame, WHOLE_MAX_SIDE_PX) : { width: 0, height: 0 },
+      background: still ? fill : background,
+      loopImage: silent && visual?.kind === "image" && visual.animated,
+      format,
+      gif:
+        withGif && frame
+          ? { size: outputSize(frame, GIF.maxSidePx), background: transparent ? "transparent" : background }
+          : null,
       wantAudio: audioSourceFile !== null,
     };
-    setPhase({ name: "exporting", progress: 0 });
     try {
       const result = await exporter.export(job, (progress) => setPhase({ name: "exporting", progress }));
-      const previewUrl = result.video ? URL.createObjectURL(result.video.blob) : null;
+      const shown = result.video ?? result.image;
+      const previewUrl = shown ? URL.createObjectURL(shown.blob) : null;
       const stamp = new Date().toISOString().slice(0, 19).replace(/\D/g, "");
       setPhase({ name: "done", result, previewUrl, stamp });
     } catch (err) {
@@ -254,13 +305,25 @@ export function Editor() {
 
   const reset = () => {
     applySources(null, null);
+    setCaption(DEFAULT_CAPTION);
     setPhase({ name: "edit" });
   };
 
   // ------------------------------------------------------------ render
 
   if (phase.name === "done") {
-    return <DonePanel {...phase} onBack={() => setPhase({ name: "edit" })} onAgain={reset} />;
+    return (
+      <DonePanel
+        {...phase}
+        silent={silent}
+        onMakeGif={() => {
+          setWantGif(true);
+          void runExport(true);
+        }}
+        onBack={() => setPhase({ name: "edit" })}
+        onAgain={reset}
+      />
+    );
   }
 
   const exporting = phase.name === "exporting";
@@ -268,209 +331,278 @@ export function Editor() {
 
   return (
     <Card>
-      <CardContent className="flex flex-col gap-5">
-        <input
-          ref={inputRef}
-          type="file"
-          multiple
-          accept={ACCEPT_ANY}
-          className="sr-only"
-          tabIndex={-1}
-          aria-hidden
-          onChange={(e) => {
-            void pick([...(e.target.files ?? [])]);
-            e.target.value = "";
-          }}
-        />
+      <CardContent>
+        <Tabs
+          value={mode}
+          onValueChange={(v) => applySources(visual, storedSound, v === "silent" ? "silent" : "sound")}
+          className="gap-5"
+        >
+          <TabsList aria-label={t.editor.modeLabel} className="w-full group-data-horizontal/tabs:h-[50px]">
+            {MODES.map((m) => (
+              <TabsTrigger key={m} value={m} disabled={exporting || loading}>
+                {t.editor.modes[m]}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          <TabsContent value={mode} className="flex flex-col gap-5">
+            <input
+              ref={inputRef}
+              type="file"
+              multiple
+              accept={ACCEPT_ANY}
+              className="sr-only"
+              tabIndex={-1}
+              aria-hidden
+              onChange={(e) => {
+                void pick([...(e.target.files ?? [])]);
+                e.target.value = "";
+              }}
+            />
 
-        {!hasAny ? (
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => openPicker()}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={onDrop}
-            className="flex aspect-square w-full flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-6 text-center transition-colors outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50 active:bg-muted disabled:opacity-60"
-          >
-            <span className="flex size-14 items-center justify-center rounded-full bg-primary text-primary-foreground">
-              <UploadIcon className="size-6" />
-            </span>
-            <span className="font-medium">{loading ? t.editor.loading : t.editor.pick}</span>
-            <span className="text-xs text-balance text-muted-foreground">{t.editor.pickHint}</span>
-          </button>
-        ) : (
-          <>
-            {visual && dims ? (
-              <CropBox
-                width={dims.width}
-                height={dims.height}
-                crop={crop}
-                onChange={setCrop}
-                background={visual.kind === "image" ? background : undefined}
-              >
-                {(style) =>
-                  visual.kind === "video" ? (
-                    <video
-                      ref={videoRef}
-                      src={`${visual.url}#t=0.001`}
-                      playsInline
-                      preload="auto"
-                      muted={Boolean(sound)}
-                      className="pointer-events-none absolute max-w-none object-fill"
-                      style={style}
-                      onLoadedMetadata={(e) =>
-                        setMediaDims({ url: visual.url, width: e.currentTarget.videoWidth, height: e.currentTarget.videoHeight })
-                      }
-                    />
-                  ) : (
-                    // eslint-disable-next-line @next/next/no-img-element -- blob local, sem otimização
-                    <img
-                      src={visual.url}
-                      alt=""
-                      draggable={false}
-                      className="pointer-events-none absolute max-w-none object-fill"
-                      style={style}
-                      onLoad={(e) =>
-                        setMediaDims({ url: visual.url, width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })
-                      }
-                    />
-                  )
-                }
-              </CropBox>
-            ) : (
+            {!hasAny ? (
               <button
                 type="button"
-                disabled={loading || exporting}
+                disabled={loading}
                 onClick={() => openPicker()}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={onDrop}
-                className="flex aspect-square w-full flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-6 text-center outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50 active:bg-muted"
+                className="flex aspect-square w-full flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-6 text-center transition-colors outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50 active:bg-muted disabled:opacity-60"
               >
-                <ImagePlusIcon className="size-6 text-muted-foreground" />
-                <span className="font-medium">{t.editor.addVisual}</span>
-                <span className="text-xs text-balance text-muted-foreground">{t.editor.audioOnly}</span>
+                <span className="flex size-14 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                  <UploadIcon className="size-6" />
+                </span>
+                <span className="font-medium">{loading ? t.editor.loading : t.editor.pick}</span>
+                <span className="text-xs text-balance text-muted-foreground">{t.editor.pickHint[mode]}</span>
               </button>
-            )}
-
-            {sound && <audio ref={audioRef} src={sound.url} preload="auto" className="hidden" />}
-
-            <ul className="flex flex-col gap-1">
-              {visual && (
-                <FileRow
-                  name={visual.file.name}
-                  icon={<ImagePlusIcon className="size-4" />}
-                  disabled={exporting}
-                  onRemove={() => applySources(null, sound)}
-                />
-              )}
-              {sound ? (
-                <FileRow
-                  name={sound.file.name}
-                  icon={<MusicIcon className="size-4" />}
-                  disabled={exporting}
-                  onRemove={() => applySources(visual, null)}
-                />
-              ) : (
-                <li>
-                  <Button
-                    variant="outline"
-                    className="h-11 w-full"
+            ) : (
+              <>
+                {visual && dims ? (
+                  <CropBox
+                    width={dims.width}
+                    height={dims.height}
+                    crop={crop}
+                    onChange={setCrop}
+                    background={visual.kind === "image" ? fill : undefined}
+                    inset={inset}
+                    locked={whole}
+                    frame={frameFor(dims.width, dims.height, crop, inset, whole)}
+                    overlay={captionBand && <CaptionBand band={captionBand} position={caption.position} />}
+                  >
+                    {(style) =>
+                      visual.kind === "video" ? (
+                        <video
+                          ref={videoRef}
+                          src={`${visual.url}#t=0.001`}
+                          playsInline
+                          preload="auto"
+                          muted={silent || Boolean(sound)}
+                          className="pointer-events-none absolute max-w-none object-fill"
+                          style={style}
+                          onLoadedMetadata={(e) =>
+                            setMediaDims({ url: visual.url, width: e.currentTarget.videoWidth, height: e.currentTarget.videoHeight })
+                          }
+                        />
+                      ) : (
+                        // eslint-disable-next-line @next/next/no-img-element -- blob local, sem otimização
+                        <img
+                          src={visual.url}
+                          alt=""
+                          draggable={false}
+                          className="pointer-events-none absolute max-w-none object-fill"
+                          style={style}
+                          onLoad={(e) =>
+                            setMediaDims({ url: visual.url, width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })
+                          }
+                        />
+                      )
+                    }
+                  </CropBox>
+                ) : (
+                  <button
+                    type="button"
                     disabled={loading || exporting}
                     onClick={() => openPicker()}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={onDrop}
+                    className="flex aspect-square w-full flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-6 text-center outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50 active:bg-muted"
                   >
-                    <MusicIcon />
-                    {visual?.kind === "video" && visual.hasAudio ? t.editor.replaceAudio : t.editor.addAudio}
+                    <ImagePlusIcon className="size-6 text-muted-foreground" />
+                    <span className="font-medium">{t.editor.addVisual}</span>
+                    <span className="text-xs text-balance text-muted-foreground">{t.editor.audioOnly}</span>
+                  </button>
+                )}
+
+                {sound && <audio ref={audioRef} src={sound.url} preload="auto" className="hidden" />}
+
+                <ul className="flex flex-col gap-1">
+                  {visual && (
+                    <FileRow
+                      name={visual.file.name}
+                      icon={<ImagePlusIcon className="size-4" />}
+                      disabled={exporting}
+                      onRemove={() => applySources(null, storedSound)}
+                    />
+                  )}
+                  {sound ? (
+                    <FileRow
+                      name={sound.file.name}
+                      icon={<MusicIcon className="size-4" />}
+                      disabled={exporting}
+                      onRemove={() => applySources(visual, null)}
+                    />
+                  ) : silent ? null : (
+                    <li>
+                      <Button
+                        variant="outline"
+                        className="h-11 w-full"
+                        disabled={loading || exporting}
+                        onClick={() => openPicker()}
+                      >
+                        <MusicIcon />
+                        {visual?.kind === "video" && visual.hasAudio ? t.editor.replaceAudio : t.editor.addAudio}
+                      </Button>
+                    </li>
+                  )}
+                </ul>
+
+                {visual?.kind === "image" && !sound && !silent && <p className="text-sm text-muted-foreground">{t.editor.needAudio}</p>}
+                {visual?.kind === "video" && sound && <p className="text-xs text-muted-foreground">{t.editor.videoLoops}</p>}
+
+                {silent && visual?.mime === "image/gif" && !visual.animated && (
+                  <p className="text-sm text-muted-foreground">{t.editor.gifStill}</p>
+                )}
+
+                {silent && visual && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-medium">{t.editor.fit}</span>
+                    <ToggleGroup
+                      variant="outline"
+                      spacing={0}
+                      aria-label={t.editor.fit}
+                      value={[wantWhole ? "whole" : "square"]}
+                      onValueChange={(v) => v[0] && setWantWhole(v[0] === "whole")}
+                    >
+                      {(["whole", "square"] as const).map((f) => (
+                        <ToggleGroupItem key={f} value={f} className="h-11 min-w-16">
+                          {t.editor.fits[f]}
+                        </ToggleGroupItem>
+                      ))}
+                    </ToggleGroup>
+                  </div>
+                )}
+
+                {silent && visual && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="flex flex-col">
+                      <span className="text-sm font-medium">{t.editor.makeGif}</span>
+                      {!still && <span className="text-xs text-muted-foreground">{t.editor.makeGifHint}</span>}
+                    </span>
+                    <ToggleGroup
+                      variant="outline"
+                      spacing={0}
+                      aria-label={t.editor.makeGif}
+                      value={[wantGif ? "yes" : "no"]}
+                      onValueChange={(v) => v[0] && setWantGif(v[0] === "yes")}
+                    >
+                      {(["no", "yes"] as const).map((o) => (
+                        <ToggleGroupItem key={o} value={o} className="h-11 min-w-16">
+                          {t.editor[o]}
+                        </ToggleGroupItem>
+                      ))}
+                    </ToggleGroup>
+                  </div>
+                )}
+
+                {visual?.kind === "image" && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-medium">{t.editor.background}</span>
+                    <ToggleGroup
+                      variant="outline"
+                      spacing={0}
+                      aria-label={t.editor.background}
+                      value={[fill]}
+                      onValueChange={(v) => {
+                        if (v[0] === "transparent") setTransparent(true);
+                        const next = BACKGROUNDS.find((b) => b === v[0]);
+                        if (next) {
+                          setTransparent(false);
+                          setBackground(next);
+                          savePrefs({ background: next });
+                        }
+                      }}
+                    >
+                      {(canBeTransparent ? (["transparent", ...BACKGROUNDS] as const) : BACKGROUNDS).map((b) => (
+                        <ToggleGroupItem key={b} value={b} className="h-11 min-w-16">
+                          {t.editor.backgrounds[b]}
+                        </ToggleGroupItem>
+                      ))}
+                    </ToggleGroup>
+                  </div>
+                )}
+
+                {visual && <CaptionPanel caption={caption} movable={!whole} disabled={exporting} onChange={setCaption} />}
+
+                {timed && (
+                  <section className="flex flex-col gap-3" aria-label={t.editor.trim}>
+                    <Timeline
+                      key={`${timed.file.name}-${timed.file.size}-${timed.file.lastModified}`}
+                      durationMs={timed.durationMs}
+                      peaks={silent ? null : peaks}
+                      selection={selection}
+                      maxMs={presetMs}
+                      playheadMs={playheadMs}
+                      onChange={onTrim}
+                    />
+                    <div className="flex items-center justify-between gap-3">
+                      <Button
+                        variant="outline"
+                        className="h-11"
+                        disabled={exporting}
+                        onClick={playheadMs === null ? play : stop}
+                      >
+                        {playheadMs === null ? <PlayIcon /> : <PauseIcon />}
+                        {playheadMs === null ? (silent ? t.editor.playSilent : t.editor.play) : t.editor.stop}
+                      </Button>
+                      <ToggleGroup
+                        variant="outline"
+                        spacing={0}
+                        aria-label={t.editor.duration}
+                        value={[String(presetMs)]}
+                        onValueChange={(v) => {
+                          const next = DURATION_PRESETS_MS.find((p) => String(p) === v[0]);
+                          if (next) onPreset(next);
+                        }}
+                      >
+                        {DURATION_PRESETS_MS.map((ms) => (
+                          <ToggleGroupItem key={ms} value={String(ms)} className="h-11 min-w-14">
+                            {ms / 1000}s
+                          </ToggleGroupItem>
+                        ))}
+                      </ToggleGroup>
+                    </div>
+                  </section>
+                )}
+
+                {exporting ? (
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="font-medium">{t.editor.exporting}</span>
+                      <span className="text-muted-foreground tabular-nums">{Math.round(phase.progress * 100)}%</span>
+                    </div>
+                    <Progress value={phase.progress * 100} aria-label={t.editor.exporting} />
+                    <Button variant="outline" className="h-11 w-full" onClick={() => exporter.cancel()}>
+                      {t.editor.cancel}
+                    </Button>
+                  </div>
+                ) : (
+                  <Button className="h-11 w-full" disabled={!canExport || loading} onClick={() => runExport()}>
+                    {t.editor.export}
                   </Button>
-                </li>
-              )}
-            </ul>
-
-            {visual?.kind === "image" && !sound && <p className="text-sm text-muted-foreground">{t.editor.needAudio}</p>}
-            {visual?.kind === "video" && sound && <p className="text-xs text-muted-foreground">{t.editor.videoLoops}</p>}
-
-            {visual?.kind === "image" && (
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-medium">{t.editor.background}</span>
-                <ToggleGroup
-                  variant="outline"
-                  spacing={0}
-                  value={[background]}
-                  onValueChange={(v) => {
-                    const next = BACKGROUNDS.find((b) => b === v[0]);
-                    if (next) {
-                      setBackground(next);
-                      savePrefs({ background: next });
-                    }
-                  }}
-                >
-                  {BACKGROUNDS.map((b) => (
-                    <ToggleGroupItem key={b} value={b} className="h-11 min-w-16">
-                      {t.editor.backgrounds[b]}
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-              </div>
+                )}
+              </>
             )}
-
-            {timed && (
-              <section className="flex flex-col gap-3" aria-label={t.editor.trim}>
-                <Timeline
-                  key={`${timed.file.name}-${timed.file.size}-${timed.file.lastModified}`}
-                  durationMs={timed.durationMs}
-                  peaks={peaks}
-                  selection={selection}
-                  maxMs={presetMs}
-                  playheadMs={playheadMs}
-                  onChange={onTrim}
-                />
-                <div className="flex items-center justify-between gap-3">
-                  <Button
-                    variant="outline"
-                    className="h-11"
-                    disabled={exporting}
-                    onClick={playheadMs === null ? play : stop}
-                  >
-                    {playheadMs === null ? <PlayIcon /> : <PauseIcon />}
-                    {playheadMs === null ? t.editor.play : t.editor.stop}
-                  </Button>
-                  <ToggleGroup
-                    variant="outline"
-                    spacing={0}
-                    aria-label={t.editor.duration}
-                    value={[String(presetMs)]}
-                    onValueChange={(v) => {
-                      const next = DURATION_PRESETS_MS.find((p) => String(p) === v[0]);
-                      if (next) onPreset(next);
-                    }}
-                  >
-                    {DURATION_PRESETS_MS.map((ms) => (
-                      <ToggleGroupItem key={ms} value={String(ms)} className="h-11 min-w-14">
-                        {ms / 1000}s
-                      </ToggleGroupItem>
-                    ))}
-                  </ToggleGroup>
-                </div>
-              </section>
-            )}
-
-            {exporting ? (
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between text-sm">
-                  <span className="font-medium">{t.editor.exporting}</span>
-                  <span className="text-muted-foreground tabular-nums">{Math.round(phase.progress * 100)}%</span>
-                </div>
-                <Progress value={phase.progress * 100} aria-label={t.editor.exporting} />
-                <Button variant="outline" className="h-11 w-full" onClick={() => exporter.cancel()}>
-                  {t.editor.cancel}
-                </Button>
-              </div>
-            ) : (
-              <Button className="h-11 w-full" disabled={!canExport || loading} onClick={runExport}>
-                {t.editor.export}
-              </Button>
-            )}
-          </>
-        )}
+          </TabsContent>
+        </Tabs>
       </CardContent>
     </Card>
   );

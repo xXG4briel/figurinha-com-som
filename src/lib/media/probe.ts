@@ -4,10 +4,11 @@
 import { ALL_FORMATS, BlobSource, Input } from "mediabunny";
 import { MediaError } from "@/lib/errors";
 import { INPUT_LIMITS } from "@/lib/limits";
+import { openAnimated } from "@/lib/media/animated";
 import { imageSize, sniff } from "@/lib/media/sniff";
 
 export type ProbeResult =
-  | { kind: "image"; mime: string; width: number; height: number }
+  | { kind: "image"; mime: string; width: number; height: number; animated: boolean }
   | { kind: "video"; durationMs: number; width: number; height: number; hasAudio: boolean }
   | { kind: "audio"; durationMs: number };
 
@@ -23,7 +24,9 @@ export async function probe(file: File): Promise<ProbeResult> {
     if (file.size > INPUT_LIMITS.imageMaxBytes) throw new MediaError("too-large");
     const dims = imageSize(head, sniffed.mime) ?? (await decodedSize(file));
     checkImageDims(dims.width, dims.height);
-    return { kind: "image", mime: sniffed.mime, ...dims };
+    const animated = await openAnimated(file, sniffed.mime).catch(() => null);
+    animated?.decoder.close();
+    return { kind: "image", mime: sniffed.mime, animated: animated !== null, ...dims };
   }
 
   const maxBytes = sniffed.kind === "audio" ? INPUT_LIMITS.audioMaxBytes : INPUT_LIMITS.videoMaxBytes;

@@ -4,7 +4,8 @@ import { useRef, type KeyboardEvent, type PointerEvent, type ReactNode } from "r
 import { Slider } from "@/components/ui/slider";
 import { t } from "@/lib/i18n";
 import { CROP } from "@/lib/limits";
-import { panBy, previewStyle, type CropState } from "@/lib/media/crop";
+import { panBy, previewStyle, type CropState, type Frame, type VerticalInset } from "@/lib/media/crop";
+import { cn } from "@/lib/utils";
 
 type Props = {
   width: number;
@@ -12,6 +13,13 @@ type Props = {
   crop: CropState;
   onChange: (crop: CropState) => void;
   background?: string;
+  frame: Frame;
+  /** Imagem inteira: sem arrastar nem zoom. */
+  locked: boolean;
+  /** Folga vertical coberta pela faixa da frase. */
+  inset: VerticalInset;
+  /** Desenhado por cima da mídia. */
+  overlay?: ReactNode;
   /** Recebe o estilo de posicionamento que o elemento de mídia deve usar. */
   children: (style: ReturnType<typeof previewStyle>) => ReactNode;
 };
@@ -20,7 +28,7 @@ type Point = { x: number; y: number };
 
 const clampZoom = (z: number) => Math.min(CROP.maxZoom, Math.max(1, z));
 
-export function CropBox({ width, height, crop, onChange, background, children }: Props) {
+export function CropBox({ width, height, crop, onChange, background, frame, locked, inset, overlay, children }: Props) {
   const boxRef = useRef<HTMLDivElement>(null);
   const pointers = useRef(new Map<number, Point>());
   const pinchDist = useRef<number | null>(null);
@@ -32,6 +40,7 @@ export function CropBox({ width, height, crop, onChange, background, children }:
   };
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (locked) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     pinchDist.current = pointers.current.size === 2 ? dist() : null;
@@ -48,7 +57,7 @@ export function CropBox({ width, height, crop, onChange, background, children }:
       return;
     }
     if (pointers.current.size === 1) {
-      onChange(panBy(width, height, crop, e.clientX - prev.x, e.clientY - prev.y, viewPx()));
+      onChange(panBy(width, height, crop, e.clientX - prev.x, e.clientY - prev.y, viewPx(), inset));
     }
   };
 
@@ -68,7 +77,7 @@ export function CropBox({ width, height, crop, onChange, background, children }:
     const m = moves[e.key];
     if (m) {
       e.preventDefault();
-      onChange(panBy(width, height, crop, m[0], m[1], viewPx()));
+      onChange(panBy(width, height, crop, m[0], m[1], viewPx(), inset));
     } else if (e.key === "+" || e.key === "=") {
       onChange({ ...crop, zoom: clampZoom(crop.zoom + 0.1) });
     } else if (e.key === "-") {
@@ -81,33 +90,46 @@ export function CropBox({ width, height, crop, onChange, background, children }:
       <div
         ref={boxRef}
         role="group"
-        tabIndex={0}
-        aria-label={t.editor.cropArea}
-        className="relative aspect-square w-full cursor-grab touch-none overflow-hidden rounded-lg bg-muted outline-none select-none focus-visible:ring-3 focus-visible:ring-ring/50 active:cursor-grabbing"
-        style={background ? { backgroundColor: background } : undefined}
+        tabIndex={locked ? -1 : 0}
+        aria-label={locked ? t.editor.previewArea : t.editor.cropArea}
+        className={cn(
+          "relative mx-auto overflow-hidden rounded-lg bg-muted outline-none select-none",
+          !locked && "cursor-grab touch-none focus-visible:ring-3 focus-visible:ring-ring/50 active:cursor-grabbing",
+        )}
+        style={{
+          aspectRatio: frame.width / frame.height,
+          // Imagem comprida: limita a altura e mantém a proporção.
+          width: `min(100%, ${(65 * frame.width) / frame.height}dvh)`,
+          backgroundColor: background,
+        }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
-        onKeyDown={onKeyDown}
+        onKeyDown={locked ? undefined : onKeyDown}
       >
-        {children(previewStyle(width, height, crop))}
+        {children(previewStyle(frame.rect))}
+        {overlay}
       </div>
-      <p className="text-xs text-muted-foreground">{t.editor.frame}</p>
-      <div className="flex h-11 items-center gap-3">
-        <span className="text-sm font-medium">{t.editor.zoom}</span>
-        <Slider
-          aria-label={t.editor.zoom}
-          min={1}
-          max={CROP.maxZoom}
-          step={0.01}
-          value={[crop.zoom]}
-          onValueChange={(v) => {
-            const z = Array.isArray(v) ? v[0] : v;
-            onChange({ ...crop, zoom: clampZoom(z) });
-          }}
-        />
-      </div>
+      {!locked && (
+        <>
+          <p className="text-xs text-muted-foreground">{t.editor.frame}</p>
+          <div className="flex h-11 items-center gap-3">
+            <span id="crop-zoom" className="text-sm font-medium">{t.editor.zoom}</span>
+            <Slider
+              aria-labelledby="crop-zoom"
+              min={1}
+              max={CROP.maxZoom}
+              step={0.01}
+              value={[crop.zoom]}
+              onValueChange={(v) => {
+                const z = Array.isArray(v) ? v[0] : v;
+                onChange({ ...crop, zoom: clampZoom(z) });
+              }}
+            />
+          </div>
+        </>
+      )}
     </div>
   );
 }

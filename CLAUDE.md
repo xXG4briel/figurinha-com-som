@@ -11,9 +11,18 @@ baixa o arquivo pronto. Objetivo: utilidade, hype e portfólio. **Sem anúncios,
 backend.** Métrica de sucesso é uso (figurinhas exportadas), não receita.
 
 O escopo é **o básico bem feito**: um fluxo, uma tela, rápido no celular. Nada de editor de vídeo,
-desenho, texto, filtros ou galeria até o fluxo principal estar sólido.
+desenho, filtros ou galeria até o fluxo principal estar sólido.
 
 ### Fluxo principal (v1)
+
+Duas abas no editor, com o mesmo fluxo:
+
+- **Com som**: sempre 1:1; imagem/GIF exige um áudio. Gera MP4 e o áudio do trecho.
+- **Sem som**: imagem, GIF ou vídeo, sem pedir áudio. Formato "Inteira" (padrão): o quadro
+  segue a proporção da imagem (maior lado até 1024 px), sem corte, e a frase **soma altura** em vez
+  de cobrir. Ou 1:1, como na outra aba. Imagem parada gera **PNG** (fundo transparente por padrão);
+  GIF e vídeo geram MP4 mudo. A opção "Gerar GIF também" (ou o botão na tela
+  final) entrega um GIF **além** do arquivo principal (até 480 px; vídeo a 10 fps). Escolher um áudio nesta aba leva para "Com som".
 
 1. **Entrada**: arquivo de vídeo (MP4, MOV, WebM) ou áudio (MP3, M4A, WAV, OGG, AAC); depois,
    imagem + áudio (PNG, JPG, WebP, GIF). Escolher arquivo é o caminho principal no celular;
@@ -22,6 +31,9 @@ desenho, texto, filtros ou galeria até o fluxo principal estar sólido.
    Duração máxima por preset `5s | 10s` (padrão 10s), mínimo 0,1s. Botão para ouvir só o trecho.
 3. **Enquadramento 1:1**: recorte quadrado centrado, arrastável com o dedo. Fundo sólido quando a
    origem tem transparência (MP4 não tem alfa).
+   - **Frase** (opcional): faixa opaca preta ou branca no topo ou na base, texto na cor inversa,
+     3 fontes e tamanho ajustável. A imagem pode ser arrastada além da borda até a altura da faixa,
+     que cobre o vão. É desenhada uma vez na UI (`lib/media/caption.ts`) e o worker recebe o bitmap.
 4. **Exportar e baixar**, localmente:
    - **MP4 quadrado** (H.264 + AAC, 512×512, ≤ preset): para "Criar figurinha" a partir de um
      vídeo da galeria no WhatsApp.
@@ -107,14 +119,14 @@ desenho, texto, filtros ou galeria até o fluxo principal estar sólido.
 src/
   app/                    rotas; / (editor), depois /como-usar e /privacidade
   components/
-    editor/               Editor, Timeline, Waveform, CropBox, ExportPanel
+    editor/               Editor, Timeline, CropBox, CaptionPanel, DonePanel
     ui/                   shadcn (gerado)
     theme-provider.tsx, theme-toggle.tsx
   lib/
     i18n.ts               todos os textos da interface (pt-BR)
     limits.ts             TODAS as constantes de limite
     utils.ts              cn
-    media/                probe, waveform, crop (puro), export-webcodecs, export-ffmpeg (lazy), export
+    media/                probe, waveform, crop (puro), caption (frase), export-webcodecs, export-ffmpeg (lazy), export
     sources/              adapters de entrada (arquivo hoje; URL no futuro)
     errors.ts             erros tipados (unsupported-video, too-large, encode-failed, ...)
   workers/
@@ -128,7 +140,7 @@ isolada e testável sem DOM sempre que der.
 
 Fonte da verdade: `src/lib/limits.ts`. Valores atuais: vídeo 200 MB, áudio 25 MB, imagem 20 MB;
 origem até 10 min; trecho de 0,1s até o preset (5s/10s); saída 512×512, 30 fps, áudio 48 kHz;
-imagem até 8000 px por lado e 40 MP.
+imagem até 8000 px por lado e 40 MP; frase até 120 caracteres.
 
 - Identificar o tipo pelos **bytes**, não pela extensão.
 - Checar tamanho antes de decodificar. Falhar com erro tipado e mensagem amigável em pt-BR.
@@ -174,5 +186,7 @@ A adicionar quando houver lógica de mídia: `pnpm test` (Vitest para `lib/`) e 
   - `mediabunny` (MPL-2.0): demux/decode/encode/mux no worker.
   - `@mediabunny/aac-encoder` (MPL-2.0, baseado em libavcodec/LGPL): carregado por `import()`
     só quando o navegador não tem AAC nativo (ex.: Chrome no Linux). Citar em `/licencas`.
+  - `gifenc` (MIT): encoder de GIF, carregado por `import()` só ao gerar GIF. Tipos em `src/types/`.
+  - Fontes da frase: Anton e Caveat (OFL), via `next/font`, baixadas só quando escolhidas.
 - Fixtures de teste pequenas e geradas por nós (sem mídia de terceiros no repositório).
 - Commits pequenos, no imperativo.

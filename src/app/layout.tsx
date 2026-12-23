@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Anton, Caveat, Geist, Geist_Mono } from "next/font/google";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
 import { t } from "@/lib/i18n";
@@ -7,6 +7,10 @@ import "./globals.css";
 
 const geistSans = Geist({ variable: "--font-sans", subsets: ["latin"] });
 const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
+
+// Fontes da frase (lib/media/caption.ts): só baixam quando escolhidas.
+const impact = Anton({ variable: "--font-impact", weight: "400", subsets: ["latin"], preload: false });
+const hand = Caveat({ variable: "--font-hand", weight: "700", subsets: ["latin"], preload: false });
 
 // Origem pública (https://usuario.github.io), vinda do workflow; em dev cai no localhost.
 // Imagens de app/ já saem com o basePath; canonical e og:url precisam dele explícito.
@@ -57,7 +61,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html
       lang="pt-BR"
       suppressHydrationWarning
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      className={`${geistSans.variable} ${geistMono.variable} ${impact.variable} ${hand.variable} h-full antialiased`}
     >
       <body className="flex min-h-dvh flex-col">
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
